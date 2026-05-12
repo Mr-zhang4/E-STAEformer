@@ -1,0 +1,312 @@
+import torch
+import torch.nn as nn
+from torchinfo import summary
+
+
+class AttentionLayer(nn.Module):
+    """Perform attention across the -2 dim (the -1 dim is `model_dim`)."""
+
+    def __init__(self, model_dim: int, num_heads: int = 8, mask: bool = False):
+        super().__init__()
+        assert model_dim % num_heads == 0, "model_dim must be divisible by num_heads"
+
+        self.model_dim = model_dim
+        self.num_heads = num_heads
+        self.mask = mask
+        self.head_dim = model_dim // num_heads
+
+        self.FC_Q = nn.Linear(model_dim, model_dim)
+        self.FC_K = nn.Linear(model_dim, model_dim)
+        self.FC_V = nn.Linear(model_dim, model_dim)
+        self.out_proj = nn.Linear(model_dim, model_dim)
+
+    def forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+        # query/key/value: (..., L, D)
+        batch_size = query.shape[0]
+        tgt_length = query.shape[-2]
+        src_length = key.shape[-2]
+
+        q = self.FC_Q(query)
+        k = self.FC_K(key)
+        v = self.FC_V(value)
+
+        # split heads: concat on batch dim
+        q = torch.cat(torch.split(q, self.head_dim, dim=-1), dim=0)  # (B*H, ..., L, d)
+        k = torch.cat(torch.split(k, self.head_dim, dim=-1), dim=0)
+        v = torch.cat(torch.split(v, self.head_dim, dim=-1), dim=0)
+
+        k = k.transpose(-1, -2)  # (..., d, L)
+
+        attn_score = (q @ k) / (self.head_dim ** 0.5)  # (..., Lt, Ls)
+
+        if self.mask:
+            mask = torch.ones(tgt_length, src_length, dtype=torch.bool, device=query.device).tril()
+            attn_score = attn_score.masked_fill(~mask, -torch.inf)
+
+        attn = torch.softmax(attn_score, dim=-1)
+        out = attn @ v  # (B*H, ..., Lt, d)
+
+        # merge heads
+        out = torch.cat(torch.split(out, batch_size, dim=0), dim=-1)  # (B, ..., Lt, D)
+        out = self.out_proj(out)
+        return out
+
+
+class SelfAttentionLayer(nn.Module):
+    def __init__(
+        self,
+        model_dim: int,
+        feed_forward_dim: int = 2048,
+        num_heads: int = 8,
+        dropout: float = 0.0,
+        mask: bool = False,
+    ):
+        super().__init__()
+        self.attn = AttentionLayer(model_dim, num_heads, mask)
+        self.feed_forward = nn.Sequential(
+            nn.Linear(model_dim, feed_forward_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(feed_forward_dim, model_dim),
+        )
+        self.ln1 = nn.LayerNorm(model_dim)
+        self.ln2 = nn.LayerNorm(model_dim)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, dim: int = -2) -> torch.Tensor:
+        # Attention along `dim`
+        x = x.transpose(dim, -2)  # move target dim to -2
+        residual = x
+        out = self.attn(x, x, x)
+        out = self.dropout1(out)
+        out = self.ln1(residual + out)
+
+        residual = out
+        out = self.feed_forward(out)
+        out = self.dropout2(out)
+        out = self.ln2(residual + out)
+
+        out = out.transpose(dim, -2)
+        return out
+
+
+class STAEformer(nn.Module):
+    """
+    For MTD (Madrid) with input_dim=6, channel convention:
+      ch0: traffic (target)
+      ch1: tod (0~1 float)
+      ch2: dow (0~6 int-like, stored as float ok)
+      ch3: day_type (categorical id, 0..K-1)
+      ch4: temperature (continuous; standardized in data_prepare)
+      ch5: precipitation (continuous; standardized in data_prepare)
+
+    If use_film=True:
+      - traffic -> input_proj(1->d)
+      - context (weather) -> FiLM: gate/bias modulate traffic embedding
+      - day_type -> embedding (NOT fed to MLP)
+
+    If use_film=False:
+      - use concat baseline: input_proj(input_dim->d) on x[..., :input_dim]
+      - still can append day_type embedding (recommended)
+    """
+
+    def __init__(
+        self,
+        num_nodes: int,
+        in_steps: int = 12,
+        out_steps: int = 12,
+        steps_per_day: int = 288,
+        input_dim: int = 3,
+        output_dim: int = 1,
+        input_embedding_dim: int = 24,
+        tod_embedding_dim: int = 24,
+        dow_embedding_dim: int = 24,
+        spatial_embedding_dim: int = 0,
+        adaptive_embedding_dim: int = 80,
+        feed_forward_dim: int = 256,
+        num_heads: int = 4,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        use_mixed_proj: bool = True,
+        # ---- NEW for FiLM / day_type ----
+        use_film: bool = False,
+        context_start_idx: int = 4,
+        # 兼容你 YAML 的参数名（注意你写的是 idm）
+        data_type_embedding_idm: int = 0,
+        # 也兼容另一种更直观的名字（可不用）
+        day_type_embedding_dim: int = 0,
+        day_type_vocab_size: int = 10,
+        **kwargs,  # 防止 YAML 里多余字段导致报错
+    ):
+        super().__init__()
+
+        self.num_nodes = num_nodes
+        self.in_steps = in_steps
+        self.out_steps = out_steps
+        self.steps_per_day = steps_per_day
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.input_embedding_dim = input_embedding_dim
+        self.tod_embedding_dim = tod_embedding_dim
+        self.dow_embedding_dim = dow_embedding_dim
+        self.spatial_embedding_dim = spatial_embedding_dim
+        self.adaptive_embedding_dim = adaptive_embedding_dim
+        self.feed_forward_dim = feed_forward_dim
+        self.num_heads = num_heads
+        self.num_layers = num_layers
+        self.dropout = dropout
+        self.use_mixed_proj = use_mixed_proj
+
+        self.use_film = use_film
+        self.context_start_idx = context_start_idx
+
+        # ---- day_type embedding dim: prefer YAML key data_type_embedding_idm, fallback to day_type_embedding_dim ----
+        self.day_type_embedding_dim = int(data_type_embedding_idm) if int(data_type_embedding_idm) > 0 else int(day_type_embedding_dim)
+        self.day_type_vocab_size = day_type_vocab_size
+        self.has_day_type = (self.input_dim >= 4) and (self.day_type_embedding_dim > 0)
+
+        # ---------- embeddings ----------
+        if self.tod_embedding_dim > 0:
+            self.tod_embedding = nn.Embedding(self.steps_per_day, self.tod_embedding_dim)
+        if self.dow_embedding_dim > 0:
+            self.dow_embedding = nn.Embedding(7, self.dow_embedding_dim)
+        if self.has_day_type:
+            self.day_type_embedding = nn.Embedding(self.day_type_vocab_size, self.day_type_embedding_dim)
+
+        if self.spatial_embedding_dim > 0:
+            self.node_emb = nn.Parameter(torch.empty(self.num_nodes, self.spatial_embedding_dim))
+            nn.init.xavier_uniform_(self.node_emb)
+
+        if self.adaptive_embedding_dim > 0:
+            self.adaptive_embedding = nn.Parameter(torch.empty(self.in_steps, self.num_nodes, self.adaptive_embedding_dim))
+            nn.init.xavier_uniform_(self.adaptive_embedding)
+
+        # ---------- input & FiLM ----------
+        if self.use_film:
+            # traffic only
+            self.input_proj = nn.Linear(1, self.input_embedding_dim)
+
+            # context = weather only (e.g., ch4,ch5 when input_dim=6 and context_start_idx=4)
+            self.context_dim = max(0, self.input_dim - self.context_start_idx)
+            self.context_proj = nn.Sequential(
+                nn.Linear(self.context_dim, self.input_embedding_dim),
+                nn.ReLU(inplace=True),
+                nn.Linear(self.input_embedding_dim, self.input_embedding_dim),
+            )
+            self.gate_proj = nn.Linear(self.input_embedding_dim, self.input_embedding_dim)
+            self.bias_proj = nn.Linear(self.input_embedding_dim, self.input_embedding_dim)
+        else:
+            # baseline / concat
+            self.input_proj = nn.Linear(self.input_dim, self.input_embedding_dim)
+
+        # ---------- model_dim ----------
+        self.model_dim = (
+            self.input_embedding_dim
+            + self.tod_embedding_dim
+            + self.dow_embedding_dim
+            + (self.day_type_embedding_dim if self.has_day_type else 0)
+            + self.spatial_embedding_dim
+            + self.adaptive_embedding_dim
+        )
+
+        # ---------- attention layers ----------
+        self.attn_layers_t = nn.ModuleList(
+            [SelfAttentionLayer(self.model_dim, self.feed_forward_dim, self.num_heads, self.dropout) for _ in range(self.num_layers)]
+        )
+        self.attn_layers_s = nn.ModuleList(
+            [SelfAttentionLayer(self.model_dim, self.feed_forward_dim, self.num_heads, self.dropout) for _ in range(self.num_layers)]
+        )
+
+        # ---------- output proj ----------
+        if self.use_mixed_proj:
+            self.output_proj = nn.Linear(self.in_steps * self.model_dim, self.out_steps * self.output_dim)
+        else:
+            self.temporal_proj = nn.Linear(self.in_steps, self.out_steps)
+            self.out_linear = nn.Linear(self.model_dim, self.output_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, in_steps, N, C) where C >= input_dim
+        return: (B, out_steps, N, output_dim)
+        """
+        B = x.shape[0]
+
+        # semantic split (safe even if stored as float)
+        # ch0 traffic, ch1 tod, ch2 dow, ch3 day_type, ch4.. weather
+        if self.use_film:
+            traffic = x[..., :1]  # (B,T,N,1)
+            h = self.input_proj(traffic)  # (B,T,N,d)
+
+            weather = x[..., self.context_start_idx:self.input_dim]  # (B,T,N,context_dim)
+            ctx_h = self.context_proj(weather)
+            gate = torch.sigmoid(self.gate_proj(ctx_h))
+            bias = self.bias_proj(ctx_h)
+            h = h * gate + bias
+            features = [h]
+        else:
+            base_x = x[..., :self.input_dim]  # (B,T,N,input_dim)
+            h = self.input_proj(base_x)
+            features = [h]
+
+        # ---- ToD embedding (FIX: embed only once) ----
+        if self.tod_embedding_dim > 0:
+            tod = x[..., 1]  # (B,T,N)
+            tod_idx = (tod * self.steps_per_day).long().clamp(min=0, max=self.steps_per_day - 1)
+            features.append(self.tod_embedding(tod_idx))
+
+        # ---- DoW embedding ----
+        if self.dow_embedding_dim > 0:
+            dow = x[..., 2].long().clamp(min=0, max=6)
+            features.append(self.dow_embedding(dow))
+
+        # ---- DayType embedding ----
+        if self.has_day_type:
+            day_type = x[..., 3].long().clamp(min=0, max=self.day_type_vocab_size - 1)
+            features.append(self.day_type_embedding(day_type))
+
+        # ---- spatial embedding ----
+        if self.spatial_embedding_dim > 0:
+            spatial_emb = self.node_emb.unsqueeze(0).unsqueeze(0).expand(B, self.in_steps, -1, -1)
+            features.append(spatial_emb)
+
+        # ---- adaptive embedding ----
+        if self.adaptive_embedding_dim > 0:
+            adp = self.adaptive_embedding.unsqueeze(0).expand(B, -1, -1, -1)
+            features.append(adp)
+
+        x = torch.cat(features, dim=-1)  # (B,T,N,model_dim)
+
+        # temporal then spatial attention
+        for attn in self.attn_layers_t:
+            x = attn(x, dim=1)
+        for attn in self.attn_layers_s:
+            x = attn(x, dim=2)
+
+        if self.use_mixed_proj:
+            out = x.transpose(1, 2)  # (B,N,T,D)
+            out = out.reshape(B, self.num_nodes, self.in_steps * self.model_dim)
+            out = self.output_proj(out).view(B, self.num_nodes, self.out_steps, self.output_dim)
+            out = out.transpose(1, 2)  # (B,out_steps,N,output_dim)
+        else:
+            out = x.transpose(1, 3)  # (B,D,N,T)
+            out = self.temporal_proj(out)  # (B,D,N,out_steps)
+            out = out.transpose(1, 3)  # (B,out_steps,N,D)
+            out = self.out_linear(out)  # (B,out_steps,N,output_dim)
+
+        return out
+
+
+if __name__ == "__main__":
+    # quick sanity check
+    model = STAEformer(
+        num_nodes=207,
+        in_steps=12,
+        out_steps=12,
+        steps_per_day=96,
+        input_dim=6,
+        use_film=True,
+        context_start_idx=4,
+        data_type_embedding_idm=24,
+    )
+    summary(model, [16, 12, 207, 6])
+
